@@ -2,8 +2,10 @@ use crate::errors::Result;
 use crate::kms::{KmsClientFactory, KmsClientRef, KmsConnectionConfig, KmsConnectionInfo};
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
+#[cfg(feature = "tokio")]
+use tokio::runtime::{Handle, RuntimeFlavor};
 
 /// Cache of key encryption keys (KEKs) to use when decrypting files,
 /// keyed by their base64 encoded key id
@@ -178,9 +180,7 @@ where
             .or_default()
             .clone();
         let result = {
-            // The lock guards no data, so a creator panicking while holding it can't
-            // leave anything inconsistent, and the poisoning can be ignored.
-            let _guard = creation_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _guard = lock_for_creation(&creation_lock);
             // Another request may have created the value while we waited for the lock
             match self.get_valid(&key) {
                 Some(value) => Ok(value),
@@ -236,6 +236,40 @@ where
     pub fn len(&self) -> usize {
         self.cache.lock().unwrap().len()
     }
+}
+
+/// Lock a creation lock, waiting for any other request that is creating the value.
+///
+/// The lock guards no data, so a creator panicking while holding it can't
+/// leave anything inconsistent, and the poisoning can be ignored.
+fn lock_for_creation(creation_lock: &Mutex<()>) -> MutexGuard<'_, ()> {
+    match creation_lock.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            without_runtime_worker(|| creation_lock.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+    }
+}
+
+/// Run a function that waits for another request's creator.
+///
+/// With an asynchronous KMS client, that creator may need a worker of the current Tokio
+/// runtime to complete. If the waiting requests held every worker, it would never complete,
+/// so a worker thread gives up its worker for the duration of the wait.
+#[cfg(feature = "tokio")]
+fn without_runtime_worker<T>(wait: impl FnOnce() -> T) -> T {
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(wait)
+        }
+        _ => wait(),
+    }
+}
+
+#[cfg(not(feature = "tokio"))]
+fn without_runtime_worker<T>(wait: impl FnOnce() -> T) -> T {
+    wait()
 }
 
 /// Key used to cache KMS clients and KEK write caches
