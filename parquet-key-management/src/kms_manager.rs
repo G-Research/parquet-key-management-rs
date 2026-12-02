@@ -4,8 +4,6 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
-#[cfg(feature = "tokio")]
-use tokio::runtime::{Handle, RuntimeFlavor};
 
 /// Cache of key encryption keys (KEKs) to use when decrypting files,
 /// keyed by their base64 encoded key id
@@ -29,6 +27,7 @@ pub(crate) struct KmsManager {
     kms_client_cache: ExpiringCache<KmsInstanceKey, KmsClientRef>,
     kek_read_caches: ExpiringCache<KekCacheKey, KekReadCache>,
     kek_write_caches: ExpiringCache<KmsInstanceKey, KekWriteCache>,
+    creation_wait: CreationWait,
 }
 
 impl KmsManager {
@@ -36,11 +35,21 @@ impl KmsManager {
     where
         T: KmsClientFactory + 'static,
     {
+        Self::with_creation_wait(kms_client_factory, CreationWait::default())
+    }
+
+    /// Create a manager whose caches use `creation_wait` to wait for a value
+    /// that another request is creating
+    pub fn with_creation_wait<T>(kms_client_factory: T, creation_wait: CreationWait) -> Self
+    where
+        T: KmsClientFactory + 'static,
+    {
         Self {
             kms_client_factory: Box::new(kms_client_factory),
-            kms_client_cache: ExpiringCache::new(),
-            kek_read_caches: ExpiringCache::new(),
-            kek_write_caches: ExpiringCache::new(),
+            kms_client_cache: ExpiringCache::with_creation_wait(creation_wait.clone()),
+            kek_read_caches: ExpiringCache::with_creation_wait(creation_wait.clone()),
+            kek_write_caches: ExpiringCache::with_creation_wait(creation_wait.clone()),
+            creation_wait,
         }
     }
 
@@ -68,7 +77,11 @@ impl KmsManager {
         self.clear_expired_entries(cache_lifetime);
         let key = KekCacheKey::new(kms_connection_config.key_access_token().clone());
         self.kek_read_caches
-            .get_or_create(key, cache_lifetime, || Ok(Arc::new(ExpiringCache::new())))
+            .get_or_create(key, cache_lifetime, || {
+                Ok(Arc::new(ExpiringCache::with_creation_wait(
+                    self.creation_wait.clone(),
+                )))
+            })
             .unwrap()
     }
 
@@ -81,7 +94,11 @@ impl KmsManager {
         // KEKs are wrapped by a specific KMS instance, so they can't be shared between instances
         let key = KmsInstanceKey::new(&kms_connection_config.connection_info());
         self.kek_write_caches
-            .get_or_create(key, cache_lifetime, || Ok(Arc::new(ExpiringCache::new())))
+            .get_or_create(key, cache_lifetime, || {
+                Ok(Arc::new(ExpiringCache::with_creation_wait(
+                    self.creation_wait.clone(),
+                )))
+            })
             .unwrap()
     }
 
@@ -118,6 +135,7 @@ pub(crate) struct ExpiringCache<TKey, TValue> {
     /// is left behind until the next request for that key removes it.
     creation_locks: Mutex<HashMap<TKey, Arc<Mutex<()>>>>,
     last_cleanup: Mutex<Instant>,
+    creation_wait: CreationWait,
 }
 
 #[derive(Debug)]
@@ -147,11 +165,19 @@ where
     TKey: Clone + Eq + Hash,
     TValue: Clone,
 {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with_creation_wait(CreationWait::default())
+    }
+
+    /// Create a cache that uses `creation_wait` to wait for a value
+    /// that another request is creating
+    pub fn with_creation_wait(creation_wait: CreationWait) -> Self {
         Self {
             cache: Mutex::new(HashMap::default()),
             creation_locks: Mutex::new(HashMap::default()),
             last_cleanup: Mutex::new(now()),
+            creation_wait,
         }
     }
 
@@ -180,7 +206,7 @@ where
             .or_default()
             .clone();
         let result = {
-            let _guard = lock_for_creation(&creation_lock);
+            let _guard = self.creation_wait.lock(&creation_lock);
             // Another request may have created the value while we waited for the lock
             match self.get_valid(&key) {
                 Some(value) => Ok(value),
@@ -238,38 +264,43 @@ where
     }
 }
 
-/// Lock a creation lock, waiting for any other request that is creating the value.
+/// How a request waits for another request that is creating the value it needs.
 ///
-/// The lock guards no data, so a creator panicking while holding it can't
-/// leave anything inconsistent, and the poisoning can be ignored.
-fn lock_for_creation(creation_lock: &Mutex<()>) -> MutexGuard<'_, ()> {
-    match creation_lock.try_lock() {
-        Ok(guard) => guard,
-        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        Err(TryLockError::WouldBlock) => {
-            without_runtime_worker(|| creation_lock.lock().unwrap_or_else(PoisonError::into_inner))
+/// By default the waiting thread just blocks. An asynchronous KMS client may need a thread
+/// of its runtime to complete, and would never complete if waiting requests blocked all of
+/// them, so the `ReenterAsync` implementation
+/// used with it provides the way to wait.
+#[derive(Clone, Default)]
+pub(crate) struct CreationWait(Option<Arc<WaitRunner>>);
+
+/// Runs the function it is given, which blocks until the other request has finished
+type WaitRunner = dyn Fn(&mut dyn FnMut()) + Send + Sync;
+
+impl CreationWait {
+    #[cfg(feature = "async")]
+    pub fn new(runner: impl Fn(&mut dyn FnMut()) + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(runner)))
+    }
+
+    /// Lock a creation lock, waiting for any other request that is creating the value.
+    ///
+    /// The lock guards no data, so a creator panicking while holding it can't
+    /// leave anything inconsistent, and the poisoning can be ignored.
+    fn lock<'a>(&self, creation_lock: &'a Mutex<()>) -> MutexGuard<'a, ()> {
+        let wait = || creation_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        match (creation_lock.try_lock(), &self.0) {
+            (Ok(guard), _) => guard,
+            (Err(TryLockError::Poisoned(poisoned)), _) => poisoned.into_inner(),
+            (Err(TryLockError::WouldBlock), None) => wait(),
+            (Err(TryLockError::WouldBlock), Some(runner)) => {
+                let mut guard = None;
+                // The runner passes this to `ReenterAsync::wait_blocking` as an `FnOnce`
+                // whose result must be returned, so it is called exactly once.
+                runner(&mut || guard = Some(wait()));
+                guard.expect("the wait should have been run")
+            }
         }
     }
-}
-
-/// Run a function that waits for another request's creator.
-///
-/// With an asynchronous KMS client, that creator may need a worker of the current Tokio
-/// runtime to complete. If the waiting requests held every worker, it would never complete,
-/// so a worker thread gives up its worker for the duration of the wait.
-#[cfg(feature = "tokio")]
-fn without_runtime_worker<T>(wait: impl FnOnce() -> T) -> T {
-    match Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(wait)
-        }
-        _ => wait(),
-    }
-}
-
-#[cfg(not(feature = "tokio"))]
-fn without_runtime_worker<T>(wait: impl FnOnce() -> T) -> T {
-    wait()
 }
 
 /// Key used to cache KMS clients and KEK write caches
