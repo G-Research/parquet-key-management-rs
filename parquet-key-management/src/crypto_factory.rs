@@ -9,6 +9,8 @@ use crate::key_wrapper::KeyWrapper;
 #[cfg(feature = "async")]
 use crate::kms::{reenter_async, AsyncKmsClientFactory, BridgeKmsClientFactory};
 use crate::kms::{KmsClientFactory, KmsConnectionConfig};
+#[cfg(feature = "async")]
+use crate::kms_manager::CreationWait;
 use crate::kms_manager::KmsManager;
 #[cfg(feature = "parquet")]
 use parquet::encryption::decrypt::FileDecryptionProperties;
@@ -345,12 +347,19 @@ impl CryptoFactory {
         R: reenter_async::ReenterAsync,
         F: AsyncKmsClientFactory + 'static,
     {
+        let creation_wait = CreationWait::new({
+            let reenter = reenter.clone();
+            move |wait: &mut dyn FnMut()| reenter.wait_blocking(wait)
+        });
         let bridge_factory = Arc::new(BridgeKmsClientFactory::new(
             reenter,
             Arc::new(kms_client_factory),
         ));
         CryptoFactory {
-            kms_manager: Arc::new(KmsManager::new(bridge_factory)),
+            kms_manager: Arc::new(KmsManager::with_creation_wait(
+                bridge_factory,
+                creation_wait,
+            )),
         }
     }
 

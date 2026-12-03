@@ -279,3 +279,250 @@ async fn round_trip_parquet_with_properties_tokio(
     )
     .await
 }
+
+/// Requests that wait for another request to create the value they need
+mod waiting_for_another_request {
+    use parquet_key_management::crypto_factory::{
+        CryptoFactory, DecryptionConfiguration, EncryptionConfiguration,
+    };
+    use parquet_key_management::errors::Result;
+    use parquet_key_management::kms::{
+        KmsClient, KmsClientFactory, KmsClientRef, KmsConnectionConfig, KmsConnectionInfo,
+    };
+    use parquet_key_management::test_kms::TestKmsClientFactory;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+
+    #[cfg(feature = "tokio")]
+    mod with_tokio_bridge {
+        use super::*;
+        use parquet_key_management::kms::{
+            AsyncKmsClient, AsyncKmsClientFactory, AsyncKmsClientRef,
+        };
+        use parquet_key_management::test_kms::TestAsyncKmsClientFactory;
+
+        /// Wait for something that needs a worker of the current Tokio runtime,
+        /// as a network request does
+        async fn use_a_worker() {
+            tokio::spawn(async {}).await.unwrap();
+        }
+
+        /// KMS client whose calls need a worker of the Tokio runtime they are awaited on
+        struct WorkerNeedingKmsClient(AsyncKmsClientRef);
+
+        #[async_trait::async_trait]
+        impl AsyncKmsClient for WorkerNeedingKmsClient {
+            async fn wrap_key(
+                &self,
+                key_bytes: &[u8],
+                master_key_identifier: &str,
+            ) -> Result<String> {
+                use_a_worker().await;
+                self.0.wrap_key(key_bytes, master_key_identifier).await
+            }
+
+            async fn unwrap_key(
+                &self,
+                wrapped_key: &str,
+                master_key_identifier: &str,
+            ) -> Result<Vec<u8>> {
+                use_a_worker().await;
+                self.0.unwrap_key(wrapped_key, master_key_identifier).await
+            }
+        }
+
+        /// KMS client factory that needs a worker of the Tokio runtime to create a client
+        struct WorkerNeedingKmsClientFactory(TestAsyncKmsClientFactory);
+
+        #[async_trait::async_trait]
+        impl AsyncKmsClientFactory for WorkerNeedingKmsClientFactory {
+            async fn create_client(&self, info: &KmsConnectionInfo) -> Result<AsyncKmsClientRef> {
+                use_a_worker().await;
+                let client = self.0.create_client(info).await?;
+                Ok(Arc::new(WorkerNeedingKmsClient(client)))
+            }
+        }
+
+        fn worker_needing_crypto_factory() -> Arc<CryptoFactory> {
+            Arc::new(CryptoFactory::new_async_with_tokio(
+                WorkerNeedingKmsClientFactory(TestAsyncKmsClientFactory::with_default_keys()),
+            ))
+        }
+
+        /// Write a footer key with one factory, then read it in two concurrent requests
+        /// with another factory, on a Tokio runtime with a single worker
+        fn read_footer_key_concurrently_on_a_single_worker(
+            writing_factory: &CryptoFactory,
+            reading_factory: Arc<CryptoFactory>,
+            double_wrapping: bool,
+        ) {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .build()
+                .unwrap();
+            let kms_config = Arc::new(KmsConnectionConfig::default());
+            let encryption_config = EncryptionConfiguration::builder("kf".into())
+                .set_double_wrapping(double_wrapping)
+                .build()
+                .unwrap();
+            let encryption_properties = runtime
+                .block_on(async {
+                    writing_factory
+                        .file_encryption_properties(kms_config.clone(), &encryption_config)
+                })
+                .unwrap();
+            let footer_key = encryption_properties.footer_key().clone();
+            let footer_key_metadata = encryption_properties.footer_key_metadata().cloned();
+
+            let (sender, receiver) = mpsc::channel();
+            runtime.spawn(async move {
+                // Spawned from the only worker, so both requests are queued before either starts
+                let requests: Vec<_> = (0..2)
+                    .map(|_| {
+                        let decryption_properties = reading_factory
+                            .file_decryption_properties(
+                                kms_config.clone(),
+                                DecryptionConfiguration::builder().build(),
+                            )
+                            .unwrap();
+                        let footer_key_metadata = footer_key_metadata.clone();
+                        tokio::spawn(async move {
+                            decryption_properties
+                                .footer_key(footer_key_metadata.as_deref())
+                                .map(|key| key.into_owned())
+                        })
+                    })
+                    .collect();
+                let mut footer_keys = Vec::new();
+                for request in requests {
+                    footer_keys.push(request.await.unwrap().unwrap());
+                }
+                sender.send(footer_keys).unwrap();
+            });
+            let footer_keys = receiver.recv_timeout(Duration::from_secs(10));
+            runtime.shutdown_background();
+
+            match footer_keys {
+                Ok(footer_keys) => assert_eq!(footer_keys, vec![footer_key; 2]),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("Deadlock waiting for another request")
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("A request panicked"),
+            }
+        }
+
+        /// A request waiting for another request to unwrap the same key must not keep the
+        /// runtime's only worker from the KMS call it is waiting for
+        #[test]
+        fn concurrent_requests_for_one_key_complete_on_a_single_tokio_worker() {
+            // Writing with the same factory creates its KMS client, so the requests
+            // only wait for the key encryption key to be unwrapped
+            let crypto_factory = worker_needing_crypto_factory();
+            read_footer_key_concurrently_on_a_single_worker(
+                &crypto_factory,
+                crypto_factory.clone(),
+                true,
+            );
+        }
+
+        /// A request waiting for another request to create the KMS client must not keep the
+        /// runtime's only worker from the client creation it is waiting for
+        #[test]
+        fn concurrent_requests_for_one_kms_client_complete_on_a_single_tokio_worker() {
+            // The reading factory has no KMS client yet, and without double wrapping there is
+            // no key encryption key to wait for, so both requests get to creating the client
+            read_footer_key_concurrently_on_a_single_worker(
+                &worker_needing_crypto_factory(),
+                worker_needing_crypto_factory(),
+                false,
+            );
+        }
+    }
+
+    /// Synchronous KMS client that reports when it starts to unwrap a key and then takes a while
+    struct SlowKmsClient {
+        client: KmsClientRef,
+        unwrap_started: Mutex<mpsc::Sender<()>>,
+    }
+
+    impl KmsClient for SlowKmsClient {
+        fn wrap_key(&self, key_bytes: &[u8], master_key_identifier: &str) -> Result<String> {
+            self.client.wrap_key(key_bytes, master_key_identifier)
+        }
+
+        fn unwrap_key(&self, wrapped_key: &str, master_key_identifier: &str) -> Result<Vec<u8>> {
+            self.unwrap_started.lock().unwrap().send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+            self.client.unwrap_key(wrapped_key, master_key_identifier)
+        }
+    }
+
+    struct SlowKmsClientFactory {
+        factory: TestKmsClientFactory,
+        unwrap_started: Mutex<mpsc::Sender<()>>,
+    }
+
+    impl KmsClientFactory for SlowKmsClientFactory {
+        fn create_client(&self, info: &KmsConnectionInfo) -> Result<KmsClientRef> {
+            Ok(Arc::new(SlowKmsClient {
+                client: self.factory.create_client(info)?,
+                unwrap_started: Mutex::new(self.unwrap_started.lock().unwrap().clone()),
+            }))
+        }
+    }
+
+    /// With a synchronous KMS client, a waiting request must only block its thread. Tokio
+    /// doesn't allow `block_in_place` in a `LocalSet`, so using it for the wait would panic.
+    #[test]
+    fn request_with_sync_kms_waits_in_a_tokio_local_set() {
+        let (unwrap_started, unwrap_has_started) = mpsc::channel();
+        let crypto_factory = CryptoFactory::new(SlowKmsClientFactory {
+            factory: TestKmsClientFactory::with_default_keys(),
+            unwrap_started: Mutex::new(unwrap_started),
+        });
+        let kms_config = Arc::new(KmsConnectionConfig::default());
+        let encryption_config = EncryptionConfiguration::builder("kf".into())
+            .build()
+            .unwrap();
+        let encryption_properties = crypto_factory
+            .file_encryption_properties(kms_config.clone(), &encryption_config)
+            .unwrap();
+        let footer_key = encryption_properties.footer_key().clone();
+        let footer_key_metadata = encryption_properties.footer_key_metadata().cloned();
+        let decryption_properties = || {
+            crypto_factory
+                .file_decryption_properties(
+                    kms_config.clone(),
+                    DecryptionConfiguration::builder().build(),
+                )
+                .unwrap()
+        };
+
+        let creating = decryption_properties();
+        let waiting = decryption_properties();
+        let creator = std::thread::spawn({
+            let footer_key_metadata = footer_key_metadata.clone();
+            move || {
+                creating
+                    .footer_key(footer_key_metadata.as_deref())
+                    .map(|key| key.into_owned())
+            }
+        });
+        unwrap_has_started.recv().unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let waiter_key = runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+            waiting
+                .footer_key(footer_key_metadata.as_deref())
+                .map(|key| key.into_owned())
+        }));
+
+        assert_eq!(waiter_key.unwrap(), footer_key);
+        assert_eq!(creator.join().unwrap().unwrap(), footer_key);
+        // The waiting request used the key that the other request unwrapped
+        assert!(unwrap_has_started.try_recv().is_err());
+    }
+}
