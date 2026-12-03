@@ -301,15 +301,14 @@ mod waiting_for_another_request {
         };
         use parquet_key_management::test_kms::TestAsyncKmsClientFactory;
 
-        /// KMS client whose calls need a worker of the Tokio runtime they are awaited on,
-        /// as a client making network requests does
-        struct WorkerNeedingKmsClient(AsyncKmsClientRef);
-
-        impl WorkerNeedingKmsClient {
-            async fn use_a_worker() {
-                tokio::spawn(async {}).await.unwrap();
-            }
+        /// Wait for something that needs a worker of the current Tokio runtime,
+        /// as a network request does
+        async fn use_a_worker() {
+            tokio::spawn(async {}).await.unwrap();
         }
+
+        /// KMS client whose calls need a worker of the Tokio runtime they are awaited on
+        struct WorkerNeedingKmsClient(AsyncKmsClientRef);
 
         #[async_trait::async_trait]
         impl AsyncKmsClient for WorkerNeedingKmsClient {
@@ -318,7 +317,7 @@ mod waiting_for_another_request {
                 key_bytes: &[u8],
                 master_key_identifier: &str,
             ) -> Result<String> {
-                Self::use_a_worker().await;
+                use_a_worker().await;
                 self.0.wrap_key(key_bytes, master_key_identifier).await
             }
 
@@ -327,39 +326,48 @@ mod waiting_for_another_request {
                 wrapped_key: &str,
                 master_key_identifier: &str,
             ) -> Result<Vec<u8>> {
-                Self::use_a_worker().await;
+                use_a_worker().await;
                 self.0.unwrap_key(wrapped_key, master_key_identifier).await
             }
         }
 
+        /// KMS client factory that needs a worker of the Tokio runtime to create a client
         struct WorkerNeedingKmsClientFactory(TestAsyncKmsClientFactory);
 
         #[async_trait::async_trait]
         impl AsyncKmsClientFactory for WorkerNeedingKmsClientFactory {
             async fn create_client(&self, info: &KmsConnectionInfo) -> Result<AsyncKmsClientRef> {
+                use_a_worker().await;
                 let client = self.0.create_client(info).await?;
                 Ok(Arc::new(WorkerNeedingKmsClient(client)))
             }
         }
 
-        /// A request waiting for another request to unwrap the same key must not keep the
-        /// runtime's only worker from the KMS call it is waiting for
-        #[test]
-        fn concurrent_requests_for_one_key_complete_on_a_single_tokio_worker() {
-            let crypto_factory = Arc::new(CryptoFactory::new_async_with_tokio(
+        fn worker_needing_crypto_factory() -> Arc<CryptoFactory> {
+            Arc::new(CryptoFactory::new_async_with_tokio(
                 WorkerNeedingKmsClientFactory(TestAsyncKmsClientFactory::with_default_keys()),
-            ));
+            ))
+        }
+
+        /// Write a footer key with one factory, then read it in two concurrent requests
+        /// with another factory, on a Tokio runtime with a single worker
+        fn read_footer_key_concurrently_on_a_single_worker(
+            writing_factory: &CryptoFactory,
+            reading_factory: Arc<CryptoFactory>,
+            double_wrapping: bool,
+        ) {
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .build()
                 .unwrap();
             let kms_config = Arc::new(KmsConnectionConfig::default());
             let encryption_config = EncryptionConfiguration::builder("kf".into())
+                .set_double_wrapping(double_wrapping)
                 .build()
                 .unwrap();
             let encryption_properties = runtime
                 .block_on(async {
-                    crypto_factory
+                    writing_factory
                         .file_encryption_properties(kms_config.clone(), &encryption_config)
                 })
                 .unwrap();
@@ -371,7 +379,7 @@ mod waiting_for_another_request {
                 // Spawned from the only worker, so both requests are queued before either starts
                 let requests: Vec<_> = (0..2)
                     .map(|_| {
-                        let decryption_properties = crypto_factory
+                        let decryption_properties = reading_factory
                             .file_decryption_properties(
                                 kms_config.clone(),
                                 DecryptionConfiguration::builder().build(),
@@ -397,10 +405,37 @@ mod waiting_for_another_request {
             match footer_keys {
                 Ok(footer_keys) => assert_eq!(footer_keys, vec![footer_key; 2]),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    panic!("Deadlock waiting for another request to unwrap the same key")
+                    panic!("Deadlock waiting for another request")
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => panic!("A request panicked"),
             }
+        }
+
+        /// A request waiting for another request to unwrap the same key must not keep the
+        /// runtime's only worker from the KMS call it is waiting for
+        #[test]
+        fn concurrent_requests_for_one_key_complete_on_a_single_tokio_worker() {
+            // Writing with the same factory creates its KMS client, so the requests
+            // only wait for the key encryption key to be unwrapped
+            let crypto_factory = worker_needing_crypto_factory();
+            read_footer_key_concurrently_on_a_single_worker(
+                &crypto_factory,
+                crypto_factory.clone(),
+                true,
+            );
+        }
+
+        /// A request waiting for another request to create the KMS client must not keep the
+        /// runtime's only worker from the client creation it is waiting for
+        #[test]
+        fn concurrent_requests_for_one_kms_client_complete_on_a_single_tokio_worker() {
+            // The reading factory has no KMS client yet, and without double wrapping there is
+            // no key encryption key to wait for, so both requests get to creating the client
+            read_footer_key_concurrently_on_a_single_worker(
+                &worker_needing_crypto_factory(),
+                worker_needing_crypto_factory(),
+                false,
+            );
         }
     }
 
