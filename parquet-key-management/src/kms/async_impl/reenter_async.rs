@@ -44,6 +44,14 @@ impl ReenterAsync for SmolReenterAsync {
 /// [`ReenterAsync`] implementation for [`tokio`] runtime
 /// This implementation will panic if called outside of a Tokio runtime context or if the runtime
 /// is not multi-threaded.
+///
+/// Each request that is calling the KMS, or waiting for another request to do so, occupies
+/// a thread for the duration of the call, and these threads count towards the runtime's limit
+/// of worker threads plus
+/// [`max_blocking_threads`](tokio::runtime::Builder::max_blocking_threads).
+/// If more requests than this are in progress at once, the runtime can't start a thread
+/// to take over from a blocked worker, and the requests deadlock if the KMS calls need
+/// the runtime to complete.
 #[cfg(feature = "tokio")]
 #[derive(Clone)]
 pub(crate) struct TokioReenterAsync;
